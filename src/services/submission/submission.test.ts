@@ -337,6 +337,35 @@ describeDb('Submissions (GRD-43, 44, 46)', () => {
         ).not.toBeNull();
       });
 
+      it('goes quiet when nothing is queued, and a new submission wakes it for the retry', async () => {
+        const dispatcher = t.app.dispatcher!;
+        const passes = jest.spyOn(dispatcher, 'dispatchDue');
+        const until = async (done: () => boolean) => {
+          for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 20));
+        };
+        dispatcher.start(20);
+        try {
+          await until(() => passes.mock.calls.length > 0);
+          await new Promise((r) => setTimeout(r, 300));
+          expect(passes).toHaveBeenCalledTimes(1);
+
+          await submitCode(cast.solver, cast.slug, 'sum'); // Judge is down: stays queued
+          await until(() => passes.mock.calls.length > 3);
+          expect(passes.mock.calls.length).toBeGreaterThan(3);
+          t.judge.mode = 'up';
+          await until(() => t.judge.jobs.length > 0);
+          expect(t.judge.jobs).toHaveLength(1);
+
+          await new Promise((r) => setTimeout(r, 300));
+          const settled = passes.mock.calls.length;
+          await new Promise((r) => setTimeout(r, 300));
+          expect(passes).toHaveBeenCalledTimes(settled);
+        } finally {
+          await dispatcher.stop();
+          jest.restoreAllMocks();
+        }
+      });
+
       it('keeps the same job id across tries, so a late callback still finds its submission', async () => {
         const { body } = await submitCode(cast.solver, cast.slug, 'sum');
         await t.settle();

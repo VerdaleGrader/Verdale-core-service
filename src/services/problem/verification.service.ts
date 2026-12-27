@@ -65,6 +65,13 @@ export default class VerificationService implements BackgroundWork {
     return this.options.now?.() ?? new Date();
   }
 
+  private onWork: (() => void) | undefined;
+
+  /** Called whenever a run was created, so the loop this service rides on wakes up. */
+  setOnWork(callback: () => void): void {
+    this.onWork = callback;
+  }
+
   // --- for the author -----------------------------------------------------
 
   async start(
@@ -171,6 +178,7 @@ export default class VerificationService implements BackgroundWork {
   }
 
   private schedule(runId: string, requestId?: string): void {
+    this.onWork?.();
     const work = this.dispatch(runId, requestId)
       .catch((error: unknown) => {
         this.logger.error({
@@ -243,8 +251,11 @@ export default class VerificationService implements BackgroundWork {
     }
   }
 
-  /** One pass of the background loop: hand over what is due, close what is past its deadline. */
-  async tick(): Promise<void> {
+  /**
+   * One pass of the background loop: hand over what is due, close what is past its
+   * deadline. Resolves to true while a run is still open.
+   */
+  async tick(): Promise<boolean> {
     const now = this.now();
     for (const row of await this.runs.dueForDispatch(this.prisma, now, 20)) {
       await this.dispatch(row.id);
@@ -255,6 +266,7 @@ export default class VerificationService implements BackgroundWork {
         .setContext('service.verification.tick')
         .warn({ message: 'verification closed at its deadline', data: { runId: row.id } });
     }
+    return this.runs.anyOpen(this.prisma);
   }
 
   // --- the result ---------------------------------------------------------

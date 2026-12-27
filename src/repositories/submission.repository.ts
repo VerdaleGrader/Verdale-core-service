@@ -199,6 +199,15 @@ export default class SubmissionRepository {
     });
   }
 
+  /** Whether any submission still has to be handed to Judge, now or at a later retry. */
+  async anyUndispatched(db: Db): Promise<boolean> {
+    const found = await db.submission.findFirst({
+      where: { status: 'queued', dispatched_at: null, next_dispatch_at: { not: null } },
+      select: { id: true },
+    });
+    return found !== null;
+  }
+
   /** Assigns the job id once; returns the id that is now stored. */
   async assignJobId(db: Db, id: string, candidate: string): Promise<string> {
     await db.submission.updateMany({

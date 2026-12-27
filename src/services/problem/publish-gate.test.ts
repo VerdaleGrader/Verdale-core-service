@@ -141,6 +141,32 @@ describeDb('Publish gate and versions (GRD-50 to GRD-54, GRD-116, GRD-117)', () 
       });
     });
 
+    it('wakes the idle loop, which stays on until the run is closed', async () => {
+      await ready();
+      const dispatcher = t.app.dispatcher!;
+      const passes = jest.spyOn(dispatcher, 'dispatchDue');
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      dispatcher.start(20);
+      try {
+        await pause(300);
+        expect(passes).toHaveBeenCalledTimes(1);
+        await cast.editor.request('POST', url('/verify'));
+        await pause(300);
+        expect(passes.mock.calls.length).toBeGreaterThan(2);
+        await t.prisma.verificationRun.updateMany({
+          data: { deadline_at: new Date(Date.now() - 1000) },
+        });
+        await pause(300);
+        expect((await t.prisma.verificationRun.findFirstOrThrow()).status).toBe('error');
+        const settled = passes.mock.calls.length;
+        await pause(300);
+        expect(passes).toHaveBeenCalledTimes(settled);
+      } finally {
+        await dispatcher.stop();
+        jest.restoreAllMocks();
+      }
+    });
+
     it('retries while Judge is down, and an observer cannot start a run', async () => {
       await ready();
       t.judge.mode = 'down';

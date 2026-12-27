@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaClient, User } from '../../../generated/prisma/client';
 import { OUTPUT_LIMIT_KB, TEST_LIMITS } from '@/constants/limits';
 import { ConflictError, NotFoundError, ServiceUnavailableError, ValidationError } from '@/errors';
+import BackgroundLoop from '@/libs/background-loop';
 import { JudgeClient, JudgeRejectedError, JudgeUnavailableError, JobRequest } from '@/libs/judge';
 import {
   FileStorage,
@@ -107,8 +108,7 @@ const firstLine = (text: string, limit: number) =>
  */
 export default class GenerateService {
   private readonly logger = new TLogger(Layer.SERVICE);
-  private timer: NodeJS.Timeout | undefined;
-  private readonly inflight = new Set<Promise<unknown>>();
+  private loop: BackgroundLoop | undefined;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -186,6 +186,7 @@ export default class GenerateService {
           .sort((a, b) => a.position - b.position),
       });
     });
+    this.loop?.wake();
     logger.info({
       message: 'generate started',
       data: { jobId: job.id, problemId: problem.id, runs: job.runs.length },
@@ -528,8 +529,11 @@ export default class GenerateService {
 
   // --- background work ----------------------------------------------------
 
-  /** One pass: keep every running job moving (retries, deadlines), and drop old jobs. */
-  async tick(): Promise<void> {
+  /**
+   * One pass: keep every running job moving (retries, deadlines), and drop old jobs.
+   * Resolves to true while a job is still running.
+   */
+  async tick(): Promise<boolean> {
     for (const { id } of await this.generate.listRunningJobIds(this.prisma)) {
       await this.pump(id);
     }
@@ -537,24 +541,22 @@ export default class GenerateService {
       this.prisma,
       new Date(this.now().getTime() - GENERATE_RETENTION_MS)
     );
+    return (await this.generate.listRunningJobIds(this.prisma)).length > 0;
   }
 
   startLoop(intervalMs = 2000): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      const run = this.tick().catch((error) =>
-        this.logger.error({ message: 'generate loop failed', error: error as Error })
-      );
-      this.inflight.add(run);
-      void run.finally(() => this.inflight.delete(run));
-    }, intervalMs);
-    this.timer.unref();
+    if (this.loop) return;
+    this.loop = new BackgroundLoop({
+      intervalMs,
+      pass: () => this.tick(),
+      onError: (error) => this.logger.error({ message: 'generate loop failed', error }),
+    });
+    this.loop.start();
   }
 
   async stopLoop(): Promise<void> {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
-    await Promise.allSettled([...this.inflight]);
+    await this.loop?.stop();
+    this.loop = undefined;
   }
 
   // --- views --------------------------------------------------------------

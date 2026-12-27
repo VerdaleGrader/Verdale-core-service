@@ -95,6 +95,15 @@ export default class VerificationRepository {
     });
   }
 
+  /** Whether any run still waits for Judge to accept it or to answer. */
+  async anyOpen(db: Db): Promise<boolean> {
+    const found = await db.verificationRun.findFirst({
+      where: { status: { in: ['queued', 'running'] } },
+      select: { id: true },
+    });
+    return found !== null;
+  }
+
   /** Runs that are still open after their deadline. */
   overdue(db: Db, now: Date, limit: number) {
     return db.verificationRun.findMany({
