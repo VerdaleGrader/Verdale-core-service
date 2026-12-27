@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AiProvider, PrismaClient, User } from '../../../generated/prisma/client';
 import { AI_TEST_LIMITS, OUTPUT_LIMIT_KB } from '@/constants/limits';
 import { ConflictError, NotFoundError, ServiceUnavailableError, ValidationError } from '@/errors';
+import BackgroundLoop from '@/libs/background-loop';
 import { AiClient, AiPrompt, AiProviderError, AiProviderErrorCode } from '@/libs/ai-provider';
 import { JudgeClient, JudgeRejectedError, JudgeUnavailableError, JobRequest } from '@/libs/judge';
 import {
@@ -158,7 +159,7 @@ const firstLine = (text: string, limit: number) =>
  */
 export default class AiTestService {
   private readonly logger = new TLogger(Layer.SERVICE);
-  private timer: NodeJS.Timeout | undefined;
+  private loop: BackgroundLoop | undefined;
   private readonly inflight = new Set<Promise<unknown>>();
 
   constructor(
@@ -232,6 +233,7 @@ export default class AiTestService {
         ),
       });
     });
+    this.loop?.wake();
     logger.info({
       message: 'AI testcase job started',
       data: {
@@ -609,29 +611,29 @@ export default class AiTestService {
 
   // --- background work ----------------------------------------------------
 
-  async tick(): Promise<void> {
+  /** One pass: fail jobs past their deadline and drop old ones. Resolves to true while a job is active. */
+  async tick(): Promise<boolean> {
     for (const { id } of await this.jobs.listActiveIds(this.prisma)) await this.expire(id);
     await this.jobs.deleteOlderThan(
       this.prisma,
       new Date(this.now().getTime() - AI_TEST_LIMITS.retention_ms)
     );
+    return (await this.jobs.listActiveIds(this.prisma)).length > 0;
   }
 
   startLoop(intervalMs = 5000): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      const run = this.tick().catch((error) =>
-        this.logger.error({ message: 'AI testcase loop failed', error: error as Error })
-      );
-      this.inflight.add(run);
-      void run.finally(() => this.inflight.delete(run));
-    }, intervalMs);
-    this.timer.unref();
+    if (this.loop) return;
+    this.loop = new BackgroundLoop({
+      intervalMs,
+      pass: () => this.tick(),
+      onError: (error) => this.logger.error({ message: 'AI testcase loop failed', error }),
+    });
+    this.loop.start();
   }
 
   async stopLoop(): Promise<void> {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
+    await this.loop?.stop();
+    this.loop = undefined;
     await this.idle();
   }
 

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '../../../generated/prisma/client';
 import { DISPATCH_GIVE_UP_MS } from '@/constants/limits';
+import BackgroundLoop from '@/libs/background-loop';
 import { JobRequest, JudgeClient, JudgeRejectedError, JudgeUnavailableError } from '@/libs/judge';
 import TLogger, { Layer } from '@/logging/logger';
 import ProblemRepository from '@/repositories/problem.repository';
@@ -22,7 +23,10 @@ const MAX_BACKOFF_MS = 60_000;
 
 /** Work other services want done on each tick of the background loop. */
 export interface BackgroundWork {
-  tick(): Promise<void>;
+  /** Resolves to true while there is work a later tick has to look at. */
+  tick(): Promise<boolean>;
+  /** Registers what to call when new work was created. */
+  setOnWork(callback: () => void): void;
   /** Resolves when the work started so far has finished. */
   idle(): Promise<void>;
 }
@@ -38,7 +42,7 @@ export interface BackgroundWork {
 export default class JudgeDispatcher {
   private readonly logger = new TLogger(Layer.SERVICE, 'service.dispatcher');
   private readonly inflight = new Set<Promise<unknown>>();
-  private timer: NodeJS.Timeout | undefined;
+  private loop: BackgroundLoop | undefined;
   private readonly now: () => Date;
   private readonly giveUpMs: number;
 
@@ -55,14 +59,18 @@ export default class JudgeDispatcher {
   }
 
   private verifier: BackgroundWork | undefined;
+  private verifierPending = false;
 
   /** Verification runs ride the same loop: hand-overs with backoff, and the deadline sweep. */
   attachVerifier(verifier: BackgroundWork): void {
     this.verifier = verifier;
+    verifier.setOnWork(() => this.loop?.wake());
   }
 
   /** Starts a dispatch in the background; the caller does not wait for Judge. */
   schedule(submissionId: string, requestId?: string): void {
+    // The loop retries if this first try fails.
+    this.loop?.wake();
     const run = this.dispatch(submissionId, requestId)
       .catch((error: unknown) => {
         this.logger.error({
@@ -200,7 +208,7 @@ export default class JudgeDispatcher {
     const due = await this.submissions.dueForDispatch(this.prisma, this.now(), limit);
     await Promise.all(due.map((row) => this.dispatch(row.id)));
     // Verification runs: hand-overs that failed while Judge was down, runs past their deadline.
-    await this.verifier?.tick();
+    this.verifierPending = (await this.verifier?.tick()) ?? false;
     return due.length;
   }
 
@@ -216,32 +224,21 @@ export default class JudgeDispatcher {
   }
 
   start(intervalMs = this.options.intervalMs ?? 5000): void {
-    if (this.timer) return;
-    const tick = async () => {
-      try {
+    if (this.loop) return;
+    this.loop = new BackgroundLoop({
+      intervalMs,
+      pass: async () => {
         await this.dispatchDue();
-      } catch (error) {
-        this.logger.error({ message: 'dispatch loop failed', error: error as Error });
-      }
-    };
-    // Ticks are tracked like other dispatches, so stop() waits for one that is running.
-    // A tick that is still running is not overlapped: two would pick the same due rows.
-    let ticking = false;
-    this.timer = setInterval(() => {
-      if (ticking) return;
-      ticking = true;
-      const run = tick().finally(() => {
-        ticking = false;
-        this.inflight.delete(run);
-      });
-      this.inflight.add(run);
-    }, intervalMs);
-    this.timer.unref();
+        return this.verifierPending || (await this.submissions.anyUndispatched(this.prisma));
+      },
+      onError: (error) => this.logger.error({ message: 'dispatch loop failed', error }),
+    });
+    this.loop.start();
   }
 
   async stop(): Promise<void> {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
+    await this.loop?.stop();
+    this.loop = undefined;
     await this.idle();
   }
 }

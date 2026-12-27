@@ -734,6 +734,29 @@ describeDb('The testcases page: one save, previews and Generate (GRD-108)', () =
       ).toBe('running');
     });
 
+    it('wakes the idle loop, which goes quiet again when the job ends', async () => {
+      const { solutionId } = await ready(1);
+      const generator = t.app.generator!;
+      const passes = jest.spyOn(generator, 'tick');
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      generator.startLoop(20);
+      try {
+        await pause(300);
+        expect(passes).toHaveBeenCalledTimes(1);
+        await cast.editor.request('POST', url('/generate'), { solution_id: solutionId });
+        await pause(300);
+        expect(passes.mock.calls.length).toBeGreaterThan(2);
+        await t.deliver(generated(t.judge.jobs[0]!, '4\n'));
+        await pause(300);
+        const settled = passes.mock.calls.length;
+        await pause(300);
+        expect(passes).toHaveBeenCalledTimes(settled);
+      } finally {
+        await generator.stopLoop();
+        jest.restoreAllMocks();
+      }
+    });
+
     it('fails the job when Judge refuses to answer after several tries', async () => {
       const { solutionId } = await ready(1);
       t.judge.mode = 'down';

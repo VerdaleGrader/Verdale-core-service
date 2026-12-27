@@ -57,6 +57,12 @@ The fields of a version are in two groups defined once in `src/constants/version
 
 Problems reach solvers through Tracks and Collections (GRD-77 to GRD-82), and a version can have a PDF statement (GRD-73). Everything about them, including what solvers see and why, is in [tracks.md](tracks.md).
 
+## Background loops and the database (GRD-131)
+
+Core runs three loops: the dispatcher (hand-overs to Judge that failed, verification deadlines), "generate expected output" (parallel hand-overs, retries, deadlines) and AI testcases (deadlines). They use `src/libs/background-loop.ts`: one pass at startup, a pass every 2 to 5 seconds **only while there is unfinished work**, and otherwise one sweep every 6 hours. This matters on Neon: a query every few seconds keeps the compute from scaling to zero and uses up the plan's CU-hours. Code that creates work for a loop must wake it **after** the transaction commits. The sweep also deletes generate and AI jobs older than 24 hours, so an idle Core may keep them up to 6 hours longer.
+
+`GET /ready` queries the database. Point uptime monitors at `/health`, or they keep the compute awake too.
+
 ## Limits and ranges (decisions, 2026-10-11)
 
 All are in `src/constants/limits.ts` and are sent to the web app in `constraints`, so nothing is hard-coded twice. They sit inside the Judge contract (time 100 ms to 20 s, memory 16 MB to 2 GB) and inside CHECK constraints in the database.

@@ -48,6 +48,7 @@ async function main() {
       message: 'JUDGE_KEY_ID / JUDGE_SECRET are not set: submissions are kept but not judged',
     });
   }
+  // These loops query the database only while there is unfinished work (GRD-131).
   // Retries hand-overs to Judge that failed while it was down.
   app.dispatcher?.start();
   // Keeps "generate expected output" jobs moving and removes old ones.
